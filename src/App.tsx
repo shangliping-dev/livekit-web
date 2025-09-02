@@ -2,10 +2,10 @@ import React, { useState, useEffect } from 'react';
 import { LiveKitRoom, VideoConference } from '@livekit/components-react';
 import '@livekit/components-styles';
 import axios from 'axios';
-import { v4 as uuidv4 } from 'uuid'; // 用于生成设备 ID
+import { v4 as uuidv4 } from 'uuid';
 import { ToastContainer, toast } from 'react-toastify';
 import 'react-toastify/dist/ReactToastify.css';
-import './App.css'; // 自定义 CSS
+import './App.css';
 
 // 配置常量
 const API_URL = 'http://10.244.7.144:8085';
@@ -14,6 +14,7 @@ const DEFAULT_E2EE = false;
 const DEFAULT_E2EE_KEY = '';
 const DEVICE_ID_KEY = 'deviceId';
 const SESSION_TOKEN_KEY = 'sessionToken';
+const REGISTER_TOKEN_KEY = 'registerToken'; // 新增：存储 registerToken
 
 // 日志辅助函数
 const logDebug = (step, status, data) => {
@@ -32,29 +33,52 @@ const App = () => {
   const [registerForm, setRegisterForm] = useState({ name: '', location: '', geoLocation: '', reserved: '' });
   const [isLoading, setIsLoading] = useState(false);
 
-  // 初始化：检查定位权限和加载存储的 deviceId
+  // 初始化：检查定位权限和加载存储的 deviceId/registerToken
   useEffect(() => {
     const init = async () => {
       setIsLoading(true);
+      logDebug('Initialization', 'start', { message: 'Starting initialization' });
       try {
         // 检查定位权限
         navigator.geolocation.getCurrentPosition(
-          () => setHasLocationPermission(true),
           () => {
+            setHasLocationPermission(true);
+            logDebug('Initialization', 'location_permission', { status: 'granted' });
+          },
+          (error) => {
             setHasLocationPermission(false);
+            logDebug('Initialization', 'location_permission_error', { message: error.message });
             toast.error('Location permission denied');
           },
           { enableHighAccuracy: false, timeout: 30000, maximumAge: 10000 }
         );
 
-        // 加载存储的 deviceId
+        // 加载存储的 deviceId 和 registerToken
         const storedDeviceId = localStorage.getItem(DEVICE_ID_KEY);
+        const storedRegisterToken = localStorage.getItem(REGISTER_TOKEN_KEY);
+        logDebug('Initialization', 'load_storage', {
+          storedDeviceId: storedDeviceId || 'none',
+          storedRegisterToken: storedRegisterToken ? storedRegisterToken.slice(0, 10) + '...' : 'none',
+        });
+
         if (storedDeviceId) {
           setDeviceId(storedDeviceId);
-          logDebug('Initialization', 'registered_device', { deviceId: storedDeviceId });
-          setStep('query_status');
+          if (storedRegisterToken) {
+            setRegisterToken(storedRegisterToken);
+            logDebug('Initialization', 'registered_device', {
+              message: 'Found deviceId and registerToken, proceeding to query_status',
+              deviceId: storedDeviceId,
+            });
+            setStep('query_status');
+          } else {
+            logDebug('Initialization', 'missing_registerToken', {
+              message: 'Found deviceId but no registerToken, proceeding to login',
+              deviceId: storedDeviceId,
+            });
+            setStep('login');
+          }
         } else {
-          logDebug('Initialization', 'new_device', { message: 'New device' });
+          logDebug('Initialization', 'new_device', { message: 'No deviceId, starting from idle' });
           setStep('idle');
         }
       } catch (error) {
@@ -72,7 +96,7 @@ const App = () => {
     if (step === 'register' && hasLocationPermission) {
       setIsLoading(true);
       try {
-        const deviceName = navigator.userAgent.slice(0, 50); // 简化的设备名称
+        const deviceName = navigator.userAgent.slice(0, 50);
         setRegisterForm((prev) => ({ ...prev, name: deviceName }));
         navigator.geolocation.getCurrentPosition(
           (position) => {
@@ -103,16 +127,26 @@ const App = () => {
     }
     setIsLoading(true);
     try {
+      logDebug('Login', 'attempt', { apiUrl: `${API_URL}/auth/login` });
       const response = await axios.post(`${API_URL}/auth/login`, {
         username: 'device-user',
         password: '12345678',
       });
-      logDebug('Login', 'success', { registerToken: response.data.data.accessToken.slice(0, 10) + '...' });
-      setRegisterToken(response.data.data.accessToken);
-      setStep(deviceId ? 'query_status' : 'register');
+      const newRegisterToken = response.data.data.accessToken;
+      setRegisterToken(newRegisterToken);
+      localStorage.setItem(REGISTER_TOKEN_KEY, newRegisterToken); // 存储 registerToken
+      logDebug('Login', 'success', {
+        registerToken: newRegisterToken.slice(0, 10) + '...',
+        responseStatus: response.status,
+      });
       toast.success('Login successful');
+      setStep(deviceId ? 'query_status' : 'register');
     } catch (error) {
-      logDebug('Login', 'error', { message: error.message });
+      logDebug('Login', 'error', {
+        message: error.message,
+        responseStatus: error.response?.status,
+        responseData: error.response?.data,
+      });
       toast.error(`Login failed: ${error.message}`);
     } finally {
       setIsLoading(false);
@@ -122,32 +156,67 @@ const App = () => {
   // 查询设备状态
   const queryDeviceStatus = async () => {
     setIsLoading(true);
+    logDebug('Query Status', 'start', {
+      deviceId,
+      registerToken: registerToken ? registerToken.slice(0, 10) + '...' : 'none',
+      apiUrl: `${API_URL}/devices/${deviceId}`,
+    });
     try {
       const response = await axios.get(`${API_URL}/devices/${deviceId}`, {
         headers: { Authorization: `Bearer ${registerToken}` },
       });
+      logDebug('Query Status', 'response', {
+        status: response.status,
+        data: response.data,
+        statusJWT: response.data.data?.statusJWT,
+        sessionJwt: response.data.data?.sessionJwt?.slice(0, 10) + '...' || 'none',
+      });
       const { statusJWT, sessionJwt } = response.data.data;
-      logDebug('Query Status', 'response', { statusJWT, sessionJwt: sessionJwt?.slice(0, 10) + '...' });
       if (statusJWT === 'inline' && sessionJwt) {
         setSessionToken(sessionJwt);
         localStorage.setItem(SESSION_TOKEN_KEY, sessionJwt);
-        setStep('connect');
+        logDebug('Query Status', 'success', {
+          message: 'Device online, sessionToken retrieved',
+          sessionToken: sessionJwt.slice(0, 10) + '...',
+          statusJWT,
+        });
         toast.success('Device authorized');
+        setStep('connect');
       } else if (statusJWT === 'maintenance') {
         localStorage.removeItem(SESSION_TOKEN_KEY);
         setSessionToken('');
-        setStep('polling');
+        logDebug('Query Status', 'maintenance', {
+          message: 'Device in maintenance, proceeding to polling',
+          statusJWT,
+        });
         toast.info('Device in maintenance, waiting for authorization');
-      } else {
         setStep('polling');
+      } else {
+        logDebug('Query Status', 'warning', {
+          message: 'Unexpected status, defaulting to polling',
+          statusJWT,
+          fullResponse: response.data,
+        });
         toast.warn('Unexpected device status');
+        setStep('polling');
       }
     } catch (error) {
-      logDebug('Query Status', 'error', { message: error.message });
+      logDebug('Query Status', 'error', {
+        message: error.message,
+        responseStatus: error.response?.status,
+        responseData: error.response?.data,
+      });
       if (error.response?.status === 401) {
+        logDebug('Query Status', 'relogin', { message: 'Unauthorized, attempting relogin' });
+        localStorage.removeItem(REGISTER_TOKEN_KEY); // 清除失效的 token
+        setRegisterToken('');
         setStep('login');
         toast.error('Unauthorized, please login again');
       } else {
+        logDebug('Query Status', 'error', {
+          message: 'Status query failed, returning to idle',
+          error: error.message,
+        });
         toast.error(`Status query failed: ${error.message}`);
         setStep('idle');
       }
@@ -156,17 +225,38 @@ const App = () => {
     }
   };
 
+  // 触发状态查询
+  useEffect(() => {
+    if (step === 'query_status' && deviceId && registerToken) {
+      logDebug('Query Status', 'trigger', { message: 'Starting device status query', deviceId });
+      queryDeviceStatus();
+    } else if (step === 'query_status') {
+      logDebug('Query Status', 'missing_data', {
+        message: 'Cannot query status, missing deviceId or registerToken',
+        deviceId,
+        registerToken: registerToken ? registerToken.slice(0, 10) + '...' : 'none',
+      });
+      setStep('login');
+    }
+  }, [step, deviceId, registerToken]);
+
   // 轮询
   useEffect(() => {
     let interval;
-    if (step === 'polling' && deviceId) {
-      logDebug('Polling', 'started', { deviceId });
+    if (step === 'polling' && deviceId && registerToken) {
+      logDebug('Polling', 'started', { deviceId, pollingInterval: 5000 });
       interval = setInterval(async () => {
         try {
+          logDebug('Polling', 'attempt', { apiUrl: `${API_URL}/devices/${deviceId}` });
           const response = await axios.get(`${API_URL}/devices/${deviceId}`, {
             headers: { Authorization: `Bearer ${registerToken}` },
           });
           const { statusJWT, sessionJwt } = response.data.data;
+          logDebug('Polling', 'response', {
+            status: response.status,
+            statusJWT,
+            sessionJwt: sessionJwt?.slice(0, 10) + '...' || 'none',
+          });
           if (statusJWT === 'inline' && sessionJwt) {
             setSessionToken(sessionJwt);
             localStorage.setItem(SESSION_TOKEN_KEY, sessionJwt);
@@ -175,16 +265,21 @@ const App = () => {
             toast.success('Authorization received');
           }
         } catch (error) {
-          logDebug('Polling', 'error', { message: error.message });
+          logDebug('Polling', 'error', {
+            message: error.message,
+            responseStatus: error.response?.status,
+            responseData: error.response?.data,
+          });
           if (error.response?.status === 401) {
             clearInterval(interval);
+            localStorage.removeItem(REGISTER_TOKEN_KEY);
+            setRegisterToken('');
             setStep('login');
             toast.error('Unauthorized, relogging');
           }
         }
       }, 5000);
 
-      // 轮询超时
       setTimeout(() => {
         clearInterval(interval);
         logDebug('Polling', 'timeout', { message: 'Polling timed out' });
@@ -193,11 +288,12 @@ const App = () => {
       }, 30 * 60 * 1000);
     }
     return () => clearInterval(interval);
-  }, [step, deviceId]);
+  }, [step, deviceId, registerToken]);
 
   // 注册设备
   const handleRegister = async () => {
     if (!registerForm.name || !registerForm.location) {
+      logDebug('Register Device', 'error', { message: 'Missing required fields', form: registerForm });
       toast.error('Please fill name and location fields');
       return;
     }
@@ -214,6 +310,7 @@ const App = () => {
         expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
         reserved: registerForm.reserved || '',
       };
+      logDebug('Register Device', 'attempt', { payload: { ...payload, token: payload.token.slice(0, 10) + '...' } });
       const response = await axios.post(`${API_URL}/devices`, payload, {
         headers: { Authorization: `Bearer ${registerToken}` },
       });
@@ -222,12 +319,17 @@ const App = () => {
         setDeviceId(id);
         localStorage.setItem(DEVICE_ID_KEY, id);
         setStep('polling');
+        logDebug('Register Device', 'success', { deviceId: id });
         toast.success('Device registered successfully');
       } else {
         throw new Error('No device ID in response');
       }
     } catch (error) {
-      logDebug('Register Device', 'error', { message: error.message });
+      logDebug('Register Device', 'error', {
+        message: error.message,
+        responseStatus: error.response?.status,
+        responseData: error.response?.data,
+      });
       toast.error(`Registration failed: ${error.message}`);
     } finally {
       setIsLoading(false);
