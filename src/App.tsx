@@ -8,8 +8,10 @@ import 'react-toastify/dist/ReactToastify.css';
 import './App.css';
 
 // 配置常量
-const API_URL = 'http://10.244.7.144:8085';
-const LIVEKIT_URL = 'ws://10.244.7.144:7880';
+const API_URL = import.meta.env.VITE_REG_URL;
+//const API_URL = 'http://10.244.7.144:8085';
+const LIVEKIT_URL = import.meta.env.VITE_LIVE_URL;
+//const LIVEKIT_URL = 'ws://10.244.7.144:7880';
 const DEFAULT_E2EE = false;
 const DEFAULT_E2EE_KEY = '';
 const DEVICE_ID_KEY = 'deviceId';
