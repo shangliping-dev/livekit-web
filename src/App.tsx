@@ -1,3 +1,4 @@
+// src/App.tsx
 import React, { useState, useEffect } from 'react';
 import { LiveKitRoom, VideoConference } from '@livekit/components-react';
 import '@livekit/components-styles';
@@ -5,6 +6,7 @@ import axios from 'axios';
 import { v4 as uuidv4 } from 'uuid';
 import { ToastContainer, toast } from 'react-toastify';
 import 'react-toastify/dist/ReactToastify.css';
+import { io, Socket } from 'socket.io-client';
 import './App.css';
 
 // 配置常量
@@ -16,7 +18,7 @@ const DEFAULT_E2EE = false;
 const DEFAULT_E2EE_KEY = '';
 const DEVICE_ID_KEY = 'deviceId';
 const SESSION_TOKEN_KEY = 'sessionToken';
-const REGISTER_TOKEN_KEY = 'registerToken'; // 新增：存储 registerToken
+const REGISTER_TOKEN_KEY = 'registerToken';
 
 // 日志辅助函数
 const logDebug = (step, status, data) => {
@@ -136,7 +138,7 @@ const App = () => {
       });
       const newRegisterToken = response.data.data.accessToken;
       setRegisterToken(newRegisterToken);
-      localStorage.setItem(REGISTER_TOKEN_KEY, newRegisterToken); // 存储 registerToken
+      localStorage.setItem(REGISTER_TOKEN_KEY, newRegisterToken);
       logDebug('Login', 'success', {
         registerToken: newRegisterToken.slice(0, 10) + '...',
         responseStatus: response.status,
@@ -210,7 +212,7 @@ const App = () => {
       });
       if (error.response?.status === 401) {
         logDebug('Query Status', 'relogin', { message: 'Unauthorized, attempting relogin' });
-        localStorage.removeItem(REGISTER_TOKEN_KEY); // 清除失效的 token
+        localStorage.removeItem(REGISTER_TOKEN_KEY);
         setRegisterToken('');
         setStep('login');
         toast.error('Unauthorized, please login again');
@@ -242,54 +244,109 @@ const App = () => {
     }
   }, [step, deviceId, registerToken]);
 
-  // 轮询
+  // WebSocket 更新（替换原轮询逻辑）
   useEffect(() => {
-    let interval;
-    if (step === 'polling' && deviceId && registerToken) {
-      logDebug('Polling', 'started', { deviceId, pollingInterval: 5000 });
-      interval = setInterval(async () => {
-        try {
-          logDebug('Polling', 'attempt', { apiUrl: `${API_URL}/devices/${deviceId}` });
-          const response = await axios.get(`${API_URL}/devices/${deviceId}`, {
-            headers: { Authorization: `Bearer ${registerToken}` },
-          });
-          const { statusJWT, sessionJwt } = response.data.data;
-          logDebug('Polling', 'response', {
-            status: response.status,
-            statusJWT,
-            sessionJwt: sessionJwt?.slice(0, 10) + '...' || 'none',
-          });
-          if (statusJWT === 'inline' && sessionJwt) {
-            setSessionToken(sessionJwt);
-            localStorage.setItem(SESSION_TOKEN_KEY, sessionJwt);
-            clearInterval(interval);
-            setStep('connect');
-            toast.success('Authorization received');
-          }
-        } catch (error) {
-          logDebug('Polling', 'error', {
-            message: error.message,
-            responseStatus: error.response?.status,
-            responseData: error.response?.data,
-          });
-          if (error.response?.status === 401) {
-            clearInterval(interval);
-            localStorage.removeItem(REGISTER_TOKEN_KEY);
-            setRegisterToken('');
-            setStep('login');
-            toast.error('Unauthorized, relogging');
-          }
-        }
-      }, 5000);
+    let socket: Socket | null = null;
+    let timeoutId: NodeJS.Timeout | null = null;
 
-      setTimeout(() => {
-        clearInterval(interval);
-        logDebug('Polling', 'timeout', { message: 'Polling timed out' });
-        alert('Authorization timed out. Retry?');
-        setStep('idle');
+    if (step === 'polling' && deviceId && registerToken) {
+      logDebug('WebSocket', 'started', { deviceId, apiUrl: API_URL });
+
+      // 初始化 WebSocket
+      socket = io(API_URL, {
+        auth: { token: registerToken },
+        reconnection: true,
+        reconnectionAttempts: 5,
+        reconnectionDelay: 1000,
+      });
+
+      logDebug('WebSocket', 'initializing', { deviceId, apiUrl: API_URL });
+
+      // 连接成功
+      socket.on('connect', () => {
+        logDebug('WebSocket', 'connected', { deviceId });
+        socket!.emit('subscribeDevice', { id: deviceId });
+      });
+
+      // 接收状态更新
+      socket.on('statusUpdate', (data: { id: number; statusJWT: string; sessionJwt?: string }) => {
+        logDebug('WebSocket', 'response', {
+          deviceId: data.id,
+          statusJWT: data.statusJWT,
+          sessionJwt: data.sessionJwt?.slice(0, 10) + '...' || 'none',
+        });
+
+        if (data.statusJWT === 'inline' && data.sessionJwt) {
+          setSessionToken(data.sessionJwt);
+          localStorage.setItem(SESSION_TOKEN_KEY, data.sessionJwt);
+          socket!.disconnect();
+          setStep('connect');
+          toast.success('Authorization received');
+        } else if (data.statusJWT === 'maintenance') {
+          localStorage.removeItem(SESSION_TOKEN_KEY);
+          setSessionToken('');
+          logDebug('WebSocket', 'maintenance', {
+            message: 'Device in maintenance, continuing to listen',
+            statusJWT: data.statusJWT,
+          });
+          toast.info('Device in maintenance, waiting for authorization');
+        } else {
+          logDebug('WebSocket', 'warning', {
+            message: 'Unexpected status, continuing to listen',
+            statusJWT: data.statusJWT,
+          });
+          toast.warn('Unexpected device status');
+        }
+      });
+
+      // 连接错误
+      socket.on('connect_error', (error) => {
+        logDebug('WebSocket', 'connect_error', {
+          deviceId,
+          error: error.message,
+        });
+        toast.error('WebSocket connection failed');
+        // 不立即切换状态，继续尝试重连
+      });
+
+      // 服务器错误（包括认证失败）
+      socket.on('error', (data: { message: string }) => {
+        logDebug('WebSocket', 'error', {
+          deviceId,
+          message: data.message,
+        });
+        if (data.message.includes('unauthorized') || data.message.includes('Invalid token')) {
+          socket!.disconnect();
+          localStorage.removeItem(REGISTER_TOKEN_KEY);
+          setRegisterToken('');
+          setStep('login');
+          toast.error('Unauthorized, please login again');
+        } else {
+          toast.error(`WebSocket error: ${data.message}`);
+        }
+      });
+
+      // 设置 30 分钟超时
+      timeoutId = setTimeout(() => {
+        if (socket) {
+          socket.disconnect();
+          logDebug('WebSocket', 'timeout', { message: 'WebSocket timed out', deviceId });
+          alert('Authorization timed out. Retry?');
+          setStep('idle');
+        }
       }, 30 * 60 * 1000);
     }
-    return () => clearInterval(interval);
+
+    // 清理
+    return () => {
+      if (socket) {
+        socket.disconnect();
+        logDebug('WebSocket', 'disconnected', { deviceId: deviceId ?? 'missing' });
+      }
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+      }
+    };
   }, [step, deviceId, registerToken]);
 
   // 注册设备
