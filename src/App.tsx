@@ -394,9 +394,35 @@ const App = () => {
       setIsLoading(false);
     }
   };
+  const DebugPanel = () => {
+    const [info] = useState(() => ({
+      href: window.location.href,
+      hostname: window.location.hostname,
+      protocol: window.location.protocol,
+      port: window.location.port,
+      userAgent: navigator.userAgent,
+      ipv6Hint: window.location.hostname.includes(':') ? '可能是IPv6地址' : 'IPv4或域名',
+    }));
+
+    return (
+      <div style={{ background: '#f9f9f9', padding: '1rem', fontSize: '0.85rem', borderBottom: '1px solid #ccc' }}>
+        <strong>🛠 调试信息</strong>
+        <ul style={{ margin: 0, paddingLeft: '1rem' }}>
+          <li>页面地址: {info.href}</li>
+          <li>主机名: {info.hostname}</li>
+          <li>协议: {info.protocol}</li>
+          <li>端口: {info.port}</li>
+          <li>IPv6提示: {info.ipv6Hint}</li>
+          <li>User Agent: {info.userAgent}</li>
+        </ul>
+      </div>
+    );
+  };
+
 
   return (
     <div className="container">
+      <DebugPanel /> {/* 👈 添加调试信息组件 */}
       {step === 'connect' && sessionToken ? (
         <LiveKitRoom serverUrl={LIVEKIT_URL} token={sessionToken} connect={true}>
           <VideoConference />
